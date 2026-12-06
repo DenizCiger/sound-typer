@@ -12,8 +12,8 @@ import { ARENA_ASPECT, budgetWindow, hitWeights, intensityAt, rng, sample, scale
  * bumps spawn small, light hazards and a drop's slams spawn wide bars, crosses and bursts.
  *
  * Design rules: fast and dense, but readable. Bars across the arena are the main event; small
- * stuff comes in predictable patterns (trails stepping across the arena, volleys of parallel
- * shots) rather than at random; circles/boxes pop up spread apart; homing is limited to small
+ * stuff comes in predictable patterns (trails stepping across the arena, volleys of shots
+ * from one edge) rather than at random; circles/boxes pop up spread apart; homing is limited to small
  * seekers that never come back to back; and every hazard warns at least long enough to walk
  * out of it, so a dash is never forced.
  *
@@ -284,6 +284,15 @@ const BUILD_PROM = 0.6;
 const BUILD_BUDGET = 0.5;
 /** Beats between volleys in a build. */
 const BUILD_VOLLEY_BEATS = 4;
+/**
+ * How a volley's row breaks up (shares of its speed, full range): VOLLEY_LEAN from one end of the row
+ * to the other, VOLLEY_BOW in the middle against the ends (an arrow or a V), VOLLEY_JITTER per shot;
+ * VOLLEY_STRAY radians of heading per shot.
+ */
+const VOLLEY_LEAN = 0.5;
+const VOLLEY_BOW = 0.3;
+const VOLLEY_JITTER = 0.16;
+const VOLLEY_STRAY = 0.14;
 /**
  * Fireworks: a snare launches one, bursting on the next kick (else the strongest hit) FIREWORK_FLIGHT
  * seconds later at least (the difficulty's lead times this) and two beats or FIREWORK_WAIT at most.
@@ -1037,10 +1046,17 @@ export function buildShapesChart(a: TrackAnalysis, difficulty: Difficulty): Shap
     if (volleyCount++ % 4 === 0) volleyEdge = Math.floor(r() * 4);
     const speed = (40 + 24 * heft) * p.speed * pace();
     const offset = r() / n;
+    // The row breaks up as it flies: it leans (one end faster), bows into an arrow or a V, and each
+    // shot strays a little in speed and heading
+    const lean = (r() - 0.5) * VOLLEY_LEAN;
+    const bow = (r() - 0.5) * VOLLEY_BOW;
     for (let k = 0; k < n; k++) {
       const u = (k + offset) / n;
       const [x, y, angle] = volleyEdge === 0 ? [u, -0.02, Math.PI / 2] : volleyEdge === 1 ? [1.02, u, Math.PI] : volleyEdge === 2 ? [u, 1.02, -Math.PI / 2] : [-0.02, u, 0];
-      push({ kind: 'shot', warn: t - p.lead * 0.7, hit: t, end: t + 260 / speed, x, y, angle, speed, r: (1.3 + 1.4 * heft) * (1 + RAVE_SIZE * drive) });
+      const c = u - 0.5;
+      const v = speed * (1 + lean * c + bow * (1 - 4 * c * c) + (r() - 0.5) * VOLLEY_JITTER);
+      const heading = angle + (r() - 0.5) * VOLLEY_STRAY;
+      push({ kind: 'shot', warn: t - p.lead * 0.7, hit: t, end: t + 260 / v, x, y, angle: heading, speed: v, r: (1.3 + 1.4 * heft) * (1 + RAVE_SIZE * drive) });
     }
   };
 
