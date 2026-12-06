@@ -125,7 +125,6 @@ type Dance = 'kit' | 'pingpong' | 'zigzag' | 'roll' | 'stomp' | 'sway' | 'rise';
 const THEME_DANCES: Record<Theme, [Dance, Dance]> = {
   field: ['kit', 'zigzag'],
   bars: ['stomp', 'kit'],
-  walls: ['kit', 'stomp'],
   steps: ['roll', 'zigzag'],
   grid: ['zigzag', 'pingpong'],
   rain: ['pingpong', 'roll'],
@@ -584,7 +583,7 @@ export function buildShieldChart(a: TrackAnalysis, difficulty: Difficulty): Shie
   const rests = findRests(a);
   const bars = barStarts(a);
   const barLen = a.tempo > 0 ? 240 / a.tempo : 2;
-  const runs = shapesRuns(a, w, { bigAt: 0.75 }, shapes, rng(seedFor(a)));
+  const runs = shapesRuns(a, w, shapes, rng(seedFor(a)));
   const parts = speedParts(a, p);
   const chartInfo = { parts, sections };
   const rave = raveCurve(a, shapes);

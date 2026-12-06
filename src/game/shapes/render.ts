@@ -2,7 +2,7 @@ import type { Hit } from '../../audio/driver';
 import { HealthPips, prepareCanvas, sectionIndexAt, Shake, SHAKE_MAX_PX } from '../common';
 import { drawLyrics } from '../lyrics';
 import type { EffectSettings } from '../types';
-import { geometry, lastKick, lastPulse, playArea, type Geo, type Hazard } from './chart';
+import { geometry, lastPulse, playArea, rocketFlight, type Geo, type Hazard } from './chart';
 import { PLAYER_SIZE, type ShapesSim, type ShapesStep } from './sim';
 
 const BG = '#0b0a10';
@@ -202,8 +202,8 @@ export class ShapesRenderer {
       // Warning: translucent and blinking faster as the beat approaches
       const k = Math.min(1, Math.max(0, (pos - hz.warn) / Math.max(0.01, hz.hit - hz.warn)));
       const blink = 0.6 + 0.4 * Math.sin(this.time * (10 + 30 * k));
-      if (hz.kind === 'wall') {
-        this.drawWallWarning(ctx, hz, sim, u, k * blink);
+      if (hz.kind === 'rocket') {
+        this.drawRocket(ctx, hz, sim, u, k, blink);
         return;
       }
       if (hz.kind === 'shot') {
@@ -229,8 +229,8 @@ export class ShapesRenderer {
       return;
     }
     // Solid: white flash right on the beat, then hot pink
-    // Lurching walls flash again on every jolt; what lingers lights up on the music's hits
-    const age = pos - lastKick(hz, pos);
+    // What lingers lights up on the music's hits
+    const age = pos - hz.hit;
     const throb = pos - (lastPulse(hz, pos) ?? -Infinity);
     const beat = 1 + 0.06 * this.pulse;
     ctx.fillStyle = age < 0.06 ? '#fff' : throb < 0.08 ? `rgb(${this.rgb.map((c) => Math.round(c + (255 - c) * 0.55)).join(', ')})` : `rgb(${this.col})`;
@@ -240,30 +240,49 @@ export class ShapesRenderer {
     }
     for (const g of geos) {
       const scaled: Geo = g.type === 'circle' ? { ...g, r: g.r * beat }
-        : g.type === 'rect' && hz.kind !== 'bar' && hz.kind !== 'wall' && hz.kind !== 'grid' ? { ...g, hw: g.hw * beat, hh: g.hh * beat } : g;
+        : g.type === 'rect' && hz.kind !== 'bar' && hz.kind !== 'grid' ? { ...g, hw: g.hw * beat, hh: g.hh * beat } : g;
       tracePath(ctx, scaled, u, reach);
       ctx.fill();
     }
     ctx.shadowBlur = 0;
   }
 
-  /** A wall telegraphs as a strip on the edge it comes from, with its gap left open. */
-  private drawWallWarning(ctx: CanvasRenderingContext2D, hz: Extract<Hazard, { kind: 'wall' }>, sim: ShapesSim, u: number, k: number) {
-    const [ax, ay, aw, ah] = playArea(sim.arena, hz.warn);
-    const X = ax * u, Y = ay * u, W = aw * u, H = ah * u;
-    const across = hz.axis === 'v' ? ah : aw;
-    const g0 = (hz.gap * across - hz.gapSize / 2) * u, g1 = (hz.gap * across + hz.gapSize / 2) * u;
-    const depth = 1.5 * u;
-    ctx.fillStyle = `rgba(${this.col}, ${0.2 + 0.6 * k})`;
-    if (hz.axis === 'v') {
-      const x = hz.from === 0 ? X : X + W - depth;
-      ctx.fillRect(x, Y, depth, g0);
-      ctx.fillRect(x, Y + g1, depth, H - g1);
-    } else {
-      const y = hz.from === 0 ? Y : Y + H - depth;
-      ctx.fillRect(X, y, g0, depth);
-      ctx.fillRect(X + g1, y, W - g1, depth);
+  /**
+   * A firework in flight: the spot it bursts at and the lines its shots will fly along, shown from
+   * the launch, and the rocket rising to it.
+   */
+  private drawRocket(ctx: CanvasRenderingContext2D, hz: Extract<Hazard, { kind: 'rocket' }>, sim: ShapesSim, u: number, k: number, blink: number) {
+    const f = rocketFlight(hz, sim.position, sim.arena);
+    const sx = f.spotX * u, sy = f.spotY * u;
+    ctx.beginPath();
+    ctx.arc(sx, sy, hz.r * u, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(${this.col}, ${(0.06 + 0.16 * k) * blink})`;
+    ctx.fill();
+    ctx.strokeStyle = `rgba(${this.col}, ${(0.25 + 0.5 * k) * blink})`;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    // The shots' paths, growing longer as the burst nears
+    const r0 = (hz.r + 1.5) * u, r1 = (hz.r + 6 + 10 * k) * u;
+    ctx.beginPath();
+    for (let i = 0; i < hz.n; i++) {
+      const a = hz.base + (i * 2 * Math.PI) / hz.n, c = Math.cos(a), s = Math.sin(a);
+      ctx.moveTo(sx + c * r0, sy + s * r0);
+      ctx.lineTo(sx + c * r1, sy + s * r1);
     }
+    ctx.strokeStyle = `rgba(${this.col}, ${0.15 + 0.4 * k})`;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    // The rocket: a bright head with a short trail, a spark once it hangs at the spot
+    ctx.beginPath();
+    ctx.moveTo(f.tailX * u, f.tailY * u);
+    ctx.lineTo(f.x * u, f.y * u);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.lineWidth = 0.6 * u;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(f.x * u, f.y * u, (0.9 + 0.5 * k * blink) * u, 0, Math.PI * 2);
+    ctx.fillStyle = '#fff';
+    ctx.fill();
   }
 
   draw(canvas: HTMLCanvasElement, sim: ShapesSim, fx: EffectSettings) {

@@ -21,8 +21,8 @@ import { ARENA_ASPECT, budgetWindow, hitWeights, intensityAt, rng, sample, scale
  * drop, break) and a colour. Builds hold back and squeeze the arena; drops open with a slam.
  * Themes come in runs of bars (the analysis' beat grid): a run lasts as long as its bars sound
  * alike and ends when the music changes, so attacks follow the music rather than a timer. Each
- * run's theme is picked by its character (accented → bars, bassy and punchy → walls, steady →
- * steps, hats → rain, sustained → spinner), and a run that sounds like an earlier one reuses its
+ * run's theme is picked by its character (accented → bars, steady → steps, hats → rain,
+ * sustained → spinner, steady kicks → grid), and a run that sounds like an earlier one reuses its
  * theme.
  *
  * Positions are normalized to the arena (0..1); sizes and speeds are in world units
@@ -63,15 +63,16 @@ export type Hazard = Timing & (
    */
   | { kind: 'bar'; axis: 'h' | 'v'; at: number; width: number; span?: number; target: boolean }
   /**
-   * Wall sweeping across the arena with a gap to slip through. axis 'v' = vertical wall moving
-   * sideways. With `kicks` (song times) it creeps and lurches forward on each of those beats.
-   */
-  | { kind: 'wall'; axis: 'h' | 'v'; from: 0 | 1; gap: number; gapSize: number; width: number; kicks?: number[] }
-  /**
    * Beam (infinite line) through a point, rotating from a0 to a1. With `path`, pivot and angle
    * follow samples taken every `path.step` seconds from `hit` instead.
    */
   | { kind: 'beam'; x: number; y: number; a0: number; a1: number; width: number; path?: BeamPath }
+  /**
+   * Firework: a rocket launched from below the arena at `from` (warning start) flies to (x, y) and
+   * hangs there until it bursts on the beat (`hit`): a small pop of radius `r` and `n` shots (their
+   * own hazards) flying out at angles `base + k·2π/n`. Harmless in flight.
+   */
+  | { kind: 'rocket'; x: number; y: number; r: number; from: number; n: number; base: number }
   /** Small circle flying in a straight line from (x, y). */
   | { kind: 'shot'; x: number; y: number; angle: number; speed: number; r: number }
   /** Checkerboard over the play area: the cells of one parity flash solid, `fill` of their size. */
@@ -89,12 +90,11 @@ export interface BeamPath {
 
 /**
  * field: pop-ups, seekers and trails + bars on big hits. bars: full bars on every real hit,
- * volleys in between. steps: a bar marching across the arena one lane per hit. walls: sweeping
- * walls with gaps. spinner: beams around
- * a drifting pivot, ray bursts, pop-ups. rain: falling shots, seekers, big pop-ups. grid: half a
+ * volleys in between. steps: a bar marching across the arena one lane per hit. spinner: beams
+ * around a drifting pivot, ray bursts, pop-ups. rain: falling shots, seekers, big pop-ups. grid: half a
  * checkerboard flashing on the bar's big hit, pop-ups on the kicks.
  */
-export type Theme = 'field' | 'bars' | 'steps' | 'walls' | 'spinner' | 'rain' | 'grid';
+export type Theme = 'field' | 'bars' | 'steps' | 'spinner' | 'rain' | 'grid';
 
 /**
  * What a part of the song does. calm/main play their theme; a build holds back and squeezes the
@@ -146,7 +146,6 @@ interface Params {
   /** Hazard cost per second (sliding window). */
   budget: number;
   hp: number;
-  gapSize: number;
   speed: number;
   /** Least prominent hit that still spawns something (shots, trail bombs). */
   shotMin: number;
@@ -167,8 +166,6 @@ interface Params {
    * before the next one lands, so this is all the march has to leave out of the beat.
    */
   stepSlack: number;
-  /** Bars between walls (never closer than WALL_GAP_MIN seconds). */
-  wallBars: number;
   /** Shot volleys on weak hits outside rain sections. */
   volleys: boolean;
   /** Longest stretch without anything new before any usable hit fills it in. */
@@ -176,20 +173,20 @@ interface Params {
 }
 
 const PARAMS: Record<Difficulty, Params> = {
-  easy: { lead: 0.85, reaction: 0.4, budget: 3.5, hp: 6, gapSize: 26, speed: 0.9, shotMin: 0.45, bigAt: 0.8, targetRatio: 0.25, pops: 3, seekerBeats: 3, dashCooldown: 0.2, stepSlack: 0.2, beams: 1, wallBars: 2, volleys: false, idleMax: 2 },
-  normal: { lead: 0.68, reaction: 0.32, budget: 5.5, hp: 4, gapSize: 20, speed: 1.0, shotMin: 0.3, bigAt: 0.75, targetRatio: 0.4, pops: 5, seekerBeats: 2, dashCooldown: 0.25, stepSlack: 0.13, beams: 2, wallBars: 1, volleys: true, idleMax: 1.2 },
-  hard: { lead: 0.55, reaction: 0.27, budget: 7, hp: 3, gapSize: 18, speed: 1.1, shotMin: 0.2, bigAt: 0.7, targetRatio: 0.45, pops: 6, seekerBeats: 1.5, dashCooldown: 0.3, stepSlack: 0.1, beams: 2, wallBars: 1, volleys: true, idleMax: 0.8 },
+  easy: { lead: 0.85, reaction: 0.4, budget: 3.5, hp: 6, speed: 0.9, shotMin: 0.45, bigAt: 0.8, targetRatio: 0.25, pops: 3, seekerBeats: 3, dashCooldown: 0.2, stepSlack: 0.2, beams: 1, volleys: false, idleMax: 2 },
+  normal: { lead: 0.68, reaction: 0.32, budget: 5.5, hp: 4, speed: 1.0, shotMin: 0.3, bigAt: 0.75, targetRatio: 0.4, pops: 5, seekerBeats: 2, dashCooldown: 0.25, stepSlack: 0.13, beams: 2, volleys: true, idleMax: 1.2 },
+  hard: { lead: 0.55, reaction: 0.27, budget: 7, hp: 3, speed: 1.1, shotMin: 0.2, bigAt: 0.7, targetRatio: 0.45, pops: 6, seekerBeats: 1.5, dashCooldown: 0.3, stepSlack: 0.1, beams: 2, volleys: true, idleMax: 0.8 },
 };
 
-const COST: Record<Hazard['kind'], number> = { shot: 0.25, bomb: 0.8, box: 0.8, bar: 1, wall: 2, beam: 0, grid: 2.5 };
+const COST: Record<Hazard['kind'], number> = { shot: 0.25, bomb: 0.8, rocket: 0.8, box: 0.8, bar: 1, beam: 0, grid: 2.5 };
 /** Seconds between checkpoints, at least and at most; none this close to the song's end. */
 const CHECKPOINT_EVERY = 25;
 const CHECKPOINT_MAX = 35;
 const CHECKPOINT_END = 8;
 const CALM_THEMES: Theme[] = ['field', 'rain', 'steps'];
-const ALL_THEMES: Theme[] = ['field', 'bars', 'steps', 'walls', 'spinner', 'rain', 'grid'];
+const ALL_THEMES: Theme[] = ['field', 'bars', 'steps', 'spinner', 'rain', 'grid'];
 /** Themes a drop leans on. */
-const BIG_THEMES: Theme[] = ['bars', 'walls', 'spinner', 'grid'];
+const BIG_THEMES: Theme[] = ['bars', 'spinner', 'grid'];
 /** Grid cell size, world units, and how long a flash stays solid. */
 const GRID_CELL = 22;
 const GRID_LIFE = 0.3;
@@ -287,10 +284,18 @@ const BUILD_PROM = 0.6;
 const BUILD_BUDGET = 0.5;
 /** Beats between volleys in a build. */
 const BUILD_VOLLEY_BEATS = 4;
+/**
+ * Fireworks: a snare launches one, bursting on the next kick (else the strongest hit) FIREWORK_FLIGHT
+ * seconds later at least (the difficulty's lead times this) and two beats or FIREWORK_WAIT at most.
+ * One per FIREWORK_BEATS, half that in a drop or where the music raves.
+ */
+const FIREWORK_FLIGHT = [0.35, 0.6] as const;
+const FIREWORK_WAIT = 1.5;
+/** Share of its flight a rocket takes to get to its spot; it hangs there for the rest. */
+const ROCKET_RISE = 0.7;
+const FIREWORK_BEATS = 4;
 /** Beats between ray bursts, fewer when the music is intense (down to BURST_BEATS - 1). */
 const BURST_BEATS = 2;
-/** Walls come at least this many seconds apart whatever the tempo, so a run of them stays threadable. */
-const WALL_GAP_MIN = 0.9;
 /** The arena squeezes in to this scale by the end of a build, so the drop bursts it open. */
 const BUILD_SQUEEZE = 0.5;
 /** Hazard colours: violet for calm parts, pink and orange for the rest, amber builds, red drops. */
@@ -299,10 +304,6 @@ const STEP_LANES = 8;
 /** How long a steps lane stays solid, at most and at least. */
 const STEP_LIFE = 0.4;
 const STEP_MIN = 0.1;
-/** Share of a lurching wall's sweep that's a steady creep; the rest comes in jolts on the beats. */
-const WALL_CREEP = 0.3;
-/** How long a wall's lurch takes. */
-const LURCH = 0.14;
 /** Intensity from which big hits get the heavy attacks, and from which bars may home in. */
 const HEAVY_INTEN = 0.3;
 const TARGET_INTEN = 0.45;
@@ -319,7 +320,7 @@ const ZOOM_WIDE = 1.12;
 const COVER = 0.3;
 /** No single hazard spans more than this share of the play area's short side. */
 const MAX_SPAN_SHARE = 0.4;
-/** Heft from which a big hit gets the heavy attacks (walls, ray bursts, rings of shots). */
+/** Heft from which a big hit gets the heavy attacks (ray bursts, rings of shots). */
 const HEAVY = 0.45;
 /** Heft from which bars slam a cross and pop-ups burst into a ring of shots. */
 const SLAM = 0.75;
@@ -588,7 +589,7 @@ function feelDistance(x: Feel, y: Feel) {
  * never crosses a section. The theme fits the run's character; a run that sounds like an earlier
  * one gets the same theme, so a repeating riff brings back the same attack.
  */
-export function shapesRuns(a: TrackAnalysis, w: HitWeights, p: Pick<Params, 'bigAt'>, sections: ShapesSection[], r: () => number): ShapesRun[] {
+export function shapesRuns(a: TrackAnalysis, w: HitWeights, sections: ShapesSection[], r: () => number): ShapesRun[] {
   const bars = barStarts(a);
   const feel = (start: number, end: number): Feel => {
     let n = 0, kick = 0, hat = 0, heavy = 0;
@@ -606,15 +607,6 @@ export function shapesRuns(a: TrackAnalysis, w: HitWeights, p: Pick<Params, 'big
     return { dense: Math.min(1, n / bar / 8), kick: n ? kick / n : 0, hat: n ? hat / n : 0, heavy: n ? heavy / n : 0, tonal: k ? tonal / k : 0, bright: k ? bright / k : 0, inten: k ? inten / k : 0 };
   };
 
-  // Walls only come on big hits; a run without many would sit empty
-  const punchy = (start: number, end: number) => {
-    let strong = 0;
-    for (let i = 0; i < a.onsetTimes.length; i++) {
-      const t = a.onsetTimes[i];
-      if (t >= start && t < end && w.prom[i] >= p.bigAt && w.heft[i] >= HEAVY && w.inten[i] >= HEAVY_INTEN) strong++;
-    }
-    return strong / Math.max(1, end - start) >= 0.35;
-  };
   // How regular the beat is: the spread of the gaps between real hits against their mean
   const steadiness = (start: number, end: number) => {
     const times: number[] = [];
@@ -653,7 +645,7 @@ export function shapesRuns(a: TrackAnalysis, w: HitWeights, p: Pick<Params, 'big
       const f = feel(start, end);
       const len = end - start;
       const fits = (t: Theme) => (calm ? CALM_THEMES : ALL_THEMES).includes(t)
-        && !(t === 'spinner' && (len < SPINNER_MIN || f.tonal < SPINNER_TONAL || beamHolds(a, start, end).length === 0)) && !(t === 'steps' && len < STEPS_MIN) && !(t === 'walls' && !punchy(start, end));
+        && !(t === 'spinner' && (len < SPINNER_MIN || f.tonal < SPINNER_TONAL || beamHolds(a, start, end).length === 0)) && !(t === 'steps' && len < STEPS_MIN);
       const uses = (t: Theme) => runs.slice(-RECENT_RUNS).filter((q) => q.theme === t).length;
       const copy = repeated(start, end);
       const recall = past.find((q) => feelDistance(q.feel, f) < RUN_RECALL && fits(q.theme) && (q.theme !== 'grid' || (prev !== 'grid' && uses('grid') < RECENT_MAX)));
@@ -673,7 +665,6 @@ export function shapesRuns(a: TrackAnalysis, w: HitWeights, p: Pick<Params, 'big
           const fit = t === 'field' ? 0.5 + 0.6 * (1 - sec.level)
             : t === 'bars' ? 0.3 + 2 * f.heavy
             : t === 'steps' ? 0.2 + steady * Math.min(1, f.dense * 2)
-            : t === 'walls' ? 0.3 + 2 * f.kick
             : t === 'spinner' ? 0.2 + 1.5 * f.tonal * (1 - f.dense)
             : t === 'grid' ? 0.1 + 0.7 * f.kick * steady
             : 0.2 + 1.6 * f.hat * (1 - f.kick);
@@ -750,26 +741,16 @@ export function buildShapesChart(a: TrackAnalysis, difficulty: Difficulty): Shap
   const dice = (run: ShapesRun, offset: number) => rng((seed0 ^ Math.imul(run.seed + 1, 0x9e3779b1) ^ Math.imul(offset + 1, 0x85ebca6b)) >>> 0);
   const w = hitWeights(a);
   const sections = shapesSections(a);
-  const runs = shapesRuns(a, w, p, sections, r);
+  const runs = shapesRuns(a, w, sections, r);
   const rave = raveCurve(a, sections);
   const raveAt = (t: number) => rave[Math.min(rave.length - 1, Math.max(0, Math.round(t * ZOOM_RATE)))];
-  // The heaviest hit of each bar: walls only come on those, so there's at most one per bar
+  // The heaviest hit of each bar: the grid only flashes on those, so there's at most one per bar
   const barTimes = barStarts(a);
   const barTop = new Set<number>();
   for (let b = 0, i = 0; b + 1 < barTimes.length; b++) {
     let top = -1;
     for (; i < a.onsetTimes.length && a.onsetTimes[i] < barTimes[b + 1]; i++) if (top < 0 || w.heft[i] > w.heft[top]) top = i;
     if (top >= 0) barTop.add(top);
-  }
-  // ...and of each half bar (two beats), for when raving music brings walls twice as often
-  const halfTop = new Set<number>();
-  for (let b = 0, i = 0; b + 1 < barTimes.length; b++) {
-    const mid = (barTimes[b] + barTimes[b + 1]) / 2;
-    for (const until of [mid, barTimes[b + 1]]) {
-      let top = -1;
-      for (; i < a.onsetTimes.length && a.onsetTimes[i] < until; i++) if (top < 0 || w.heft[i] > w.heft[top]) top = i;
-      if (top >= 0) halfTop.add(top);
-    }
   }
   /** Whether t is on a beat whose position in the bar passes `at` (0 is the downbeat). */
   const onBeat = (t: number, at: (pos: number) => boolean) => {
@@ -799,11 +780,12 @@ export function buildShapesChart(a: TrackAnalysis, difficulty: Difficulty): Shap
   const cost = (kind: Hazard['kind']) => COST[kind] * (0.6 + 0.6 * heft);
   let id = 0;
   let lastSpawn = 0;
-  const push = (h: Omit<Timing, 'id'> & Record<string, unknown>) => {
+  /** `spendAt`: when it comes out of the budget, if not on its hit (the window takes times in order). */
+  const push = (h: Omit<Timing, 'id'> & Record<string, unknown>, spendAt = h.hit) => {
     const hz = { ...h, id: id++, warn: Math.max(0, h.warn) } as Hazard;
     // Section-long beams are free and pushed out of order; they'd jam the window's queue
     if (COST[hz.kind] > 0) {
-      budget.spend(hz.hit, cost(hz.kind));
+      budget.spend(spendAt, cost(hz.kind));
       lastSpawn = Math.max(lastSpawn, hz.hit);
     }
     hazards.push(hz);
@@ -964,6 +946,54 @@ export function buildShapesChart(a: TrackAnalysis, difficulty: Difficulty): Shap
     return true;
   };
 
+  // ---- Fireworks: a snare launches a rocket to a spot shown from the launch, and the next kick
+  // bursts it into a ring of shots ----
+  let lastFirework = -Infinity;
+  const firework = (i: number) => {
+    const t = a.onsetTimes[i];
+    const sec = sections[sectionIndexAt(sections, t)];
+    const often = sec.role === 'drop' || drive >= 0.5;
+    if (t - lastFirework < FIREWORK_BEATS * beat * (often ? 0.5 : 1) - 0.1) return false;
+    // The burst: the first kick far enough off to see it coming, else the strongest hit in reach
+    const min = Math.max(FIREWORK_FLIGHT[0], p.lead * FIREWORK_FLIGHT[1]);
+    const max = Math.min(FIREWORK_WAIT, Math.max(2 * beat, min + beat));
+    let at = -1;
+    for (let j = i + 1; j < a.onsetTimes.length && a.onsetTimes[j] <= t + max; j++) {
+      if (a.onsetTimes[j] < t + min || w.prom[j] < 0.45) continue;
+      if (voiceOf(j) === 'kick') { at = j; break; }
+      if (at < 0 || w.prom[j] * w.heft[j] > w.prom[at] * w.heft[at]) at = j;
+    }
+    if (at < 0) return false;
+    const tb = a.onsetTimes[at];
+    // Not into a rest or over into another part of the song
+    if (rests.some(([s0]) => s0 > t && s0 <= tb) || sections[sectionIndexAt(sections, tb)] !== sec) return false;
+    // The burst is as big as the hit it lands on
+    const launchHeft = heft;
+    heft = w.heft[at];
+    const n = difficulty === 'easy' ? 4 + Math.round(2 * heft) : 6 + Math.round(3 * heft + 3 * drive) + (difficulty === 'hard' ? 2 : 0);
+    if (budget.left(t, scale) < cost('rocket') + cost('shot') * n) { heft = launchHeft; return false; }
+    lastFirework = t;
+    // Best of a few spots: the one furthest from the pop-ups and other fireworks around
+    const alive = pops.filter((l) => l.end > t);
+    let bx = 0.5, by = 0.4, best = -1;
+    for (let k = 0; k < 4; k++) {
+      const x = 0.2 + r() * 0.6, y = 0.15 + r() * 0.55;
+      const d = alive.reduce((m, l) => Math.min(m, Math.hypot(l.x - x, l.y - y)), 2);
+      if (d > best) { best = d; bx = x; by = y; }
+    }
+    pops.push({ x: bx, y: by, end: tb + 0.3 });
+    const base = r() * Math.PI * 2;
+    const from = Math.min(0.95, Math.max(0.05, bx + (r() - 0.5) * 0.4));
+    // Paid for at the launch: the budget window takes its times in order
+    push({ kind: 'rocket', warn: t, hit: tb, end: tb + 0.2, x: bx, y: by, r: 3 + 4 * heft, from, n, base }, t);
+    const speed = (24 + 22 * heft) * p.speed * pace();
+    for (let k = 0; k < n; k++) {
+      push({ kind: 'shot', warn: tb, hit: tb, end: tb + 200 / speed, x: bx, y: by, angle: base + (k * 2 * Math.PI) / n, speed, r: (1.3 + 1.2 * heft) * (1 + RAVE_SIZE * drive) }, t);
+    }
+    heft = launchHeft;
+    return true;
+  };
+
   // ---- Seekers: small bombs that land where the player stood, never back to back ----
   let lastSeeker = -Infinity;
   const seeker = (t: number) => {
@@ -1079,10 +1109,6 @@ export function buildShapesChart(a: TrackAnalysis, difficulty: Difficulty): Shap
   };
 
   let alt = 0;
-  let lastWall = -Infinity;
-  let lastGap = 0.5;
-  let lastAxis: 'h' | 'v' = 'v';
-  let lastFrom: 0 | 1 = 0;
   let step = 0, stepDir = 1;
   let stepFree = -Infinity;
   let stepAxis: 'h' | 'v' = 'v';
@@ -1131,7 +1157,6 @@ export function buildShapesChart(a: TrackAnalysis, difficulty: Difficulty): Shap
       stepsSinceTurn = 0;
       alt = 0;
       volleyCount = 0;
-      lastGap = 0.5;
       newTrail();
     }
     heft = w.heft[i];
@@ -1188,7 +1213,7 @@ export function buildShapesChart(a: TrackAnalysis, difficulty: Difficulty): Shap
         if (heavy && left >= cost('bar') && fullBar(t, alt++ % 2 ? 'h' : 'v', homing)) break;
         if (weak || voice === 'hat') { if (difficulty !== 'easy') trailBomb(t); }
         else if (voice === 'kick') pop(t, big);
-        else if (!seeker(t)) pop(t, big);
+        else if (!firework(i) && !seeker(t)) pop(t, big);
         break;
 
       case 'bars':
@@ -1250,42 +1275,10 @@ export function buildShapesChart(a: TrackAnalysis, difficulty: Difficulty): Shap
         break;
       }
 
-      case 'walls': {
-        // Walls don't scale with speed fully: a wall much faster than the player can only be dashed
-        const dur = (3.6 - 1.0 * sec.energy) / Math.sqrt(p.speed);
-        // (the bars' heaviest hits wobble around the bar line, hence the slack)
-        // Raving music brings them up to twice as often, on the half bar's heaviest hit
-        const every = p.wallBars * 4 * beat * (1 - 0.5 * drive);
-        if (heavy && (barTop.has(i) || (drive > 0.5 && halfTop.has(i))) && t - lastWall > Math.max(WALL_GAP_MIN, every - 0.1) && left >= cost('wall')) {
-          // Keep the axis and direction within a run of walls; switch once things calm down
-          if (t - lastWall > dur * 2) {
-            lastAxis = r() < 0.5 ? 'h' : 'v';
-            lastFrom = r() < 0.5 ? 0 : 1;
-          }
-          // Each gap within reach of the previous one, so a run of walls stays threadable
-          const gap = t - lastWall < dur * 2 ? Math.min(0.8, Math.max(0.2, lastGap + (r() - 0.5) * 0.6)) : 0.2 + r() * 0.6;
-          lastGap = gap;
-          lastWall = t;
-          // The wall lurches forward on the beats of its sweep instead of gliding
-          const kicks: number[] = [];
-          for (let j = i + 1; j < a.onsetTimes.length && a.onsetTimes[j] < t + dur - LURCH * 2; j++) {
-            if (w.prom[j] >= 0.5 && a.onsetTimes[j] - (kicks[kicks.length - 1] ?? t) >= 0.2) kicks.push(a.onsetTimes[j]);
-          }
-          const wall = { kind: 'wall', warn: t - p.lead * 1.2, hit: t, end: t + dur, axis: lastAxis, from: lastFrom, gap, gapSize: p.gapSize, width: (6 + 6 * heft) * (1 + 0.5 * drive), kicks: kicks.length >= 3 ? kicks : undefined } as const;
-          push(wall);
-          // The heaviest hits close in from both sides at once, gaps lined up
-          if (heft >= 0.65 && difficulty !== 'easy' && budget.left(t, scale) >= cost('wall')) push({ ...wall, from: lastFrom === 0 ? 1 : 0 });
-        } else if (mid && (voice === 'snare' || (voice === 'kick' && drive > 0.5))) {
-          pop(t, big, Math.ceil(p.pops / 2));
-        } else if (difficulty !== 'easy' && voice !== 'kick') {
-          trailBomb(t);
-        }
-        break;
-      }
-
       case 'spinner':
         // The beams sweep the arena while the sound holds; the hits fire around them
         if (heavy && burst(t, note?.pivot ?? pivots.get(run))) break;
+        if (mid && voice === 'snare' && firework(i)) break;
         if (mid && voice !== 'hat' && pop(t, big, Math.ceil(p.pops / 2))) break;
         if (voice === 'hat' && (difficulty === 'hard' || (difficulty === 'normal' && inten > 0.5))) trailBomb(t);
         break;
@@ -1300,7 +1293,7 @@ export function buildShapesChart(a: TrackAnalysis, difficulty: Difficulty): Shap
       case 'rain':
         // Hats and snares rain down, kicks drop seekers, the big hits pop
         if (big) {
-          pop(t, true);
+          if (voice !== 'snare' || !firework(i)) pop(t, true);
         } else if (mid && voice === 'kick' && seeker(t)) {
           // Seeker placed
         } else if (voice !== 'kick') {
@@ -1322,13 +1315,13 @@ export function buildShapesChart(a: TrackAnalysis, difficulty: Difficulty): Shap
   }
 
   // What stays on screen throbs on the music's hits while it's solid, so the screen moves with
-  // every hit even when nothing new spawns on it (walls lurch on their beats instead)
+  // every hit even when nothing new spawns on it
   const pulseHits: number[] = [];
   for (let i = 0; i < a.onsetTimes.length; i++) {
     if (w.prom[i] >= PULSE_PROM && (pulseHits.length === 0 || a.onsetTimes[i] - pulseHits[pulseHits.length - 1] >= PULSE_GAP)) pulseHits.push(a.onsetTimes[i]);
   }
   for (const hz of hazards) {
-    if (hz.kind === 'wall' || hz.kind === 'shot' || hz.kind === 'grid' || (hz.kind === 'bar' && hz.span) || hz.end - hz.hit < 0.3) continue;
+    if (hz.kind === 'shot' || hz.kind === 'grid' || (hz.kind === 'bar' && hz.span) || hz.end - hz.hit < 0.3) continue;
     // (the hit itself already pops it)
     let lo = 0, hi = pulseHits.length;
     while (lo < hi) { const m = (lo + hi) >> 1; if (pulseHits[m] <= hz.hit + PULSE_GAP) lo = m + 1; else hi = m; }
@@ -1357,12 +1350,11 @@ export function buildShapesChart(a: TrackAnalysis, difficulty: Difficulty): Shap
   const H = 100, W = 100 * ARENA_ASPECT;
   for (const h of hazards) {
     const c: Coverage = { fixed: 0, line: 0, blob: 0 };
-    const extent = h.kind === 'bomb' || h.kind === 'shot' ? h.r * 2 : h.kind === 'box' ? h.size * Math.SQRT2 : h.kind === 'bar' && !h.span ? h.width : 0;
+    const extent = h.kind === 'bomb' || h.kind === 'shot' || h.kind === 'rocket' ? h.r * 2 : h.kind === 'box' ? h.size * Math.SQRT2 : h.kind === 'bar' && !h.span ? h.width : 0;
     switch (h.kind) {
-      case 'bomb': case 'shot': c.blob = (Math.PI * h.r * h.r) / (W * H); break;
+      case 'bomb': case 'shot': case 'rocket': c.blob = (Math.PI * h.r * h.r) / (W * H); break;
       case 'box': c.blob = (h.size * h.size) / (W * H); break;
       case 'bar': if (h.span) c.fixed = h.span; else c.line = h.width / (h.axis === 'h' ? H : W); break;
-      case 'wall': c.line = h.width / (h.axis === 'h' ? H : W); break;
       case 'beam': c.line = (h.width * Math.hypot(W, H)) / (W * H); break;
       // Its cells fit whatever the area is and it's gone in a blink: no reason to zoom out for it
       case 'grid': break;
@@ -1466,26 +1458,21 @@ export function lastPulse(hz: Hazard, t: number) {
   return last;
 }
 
-/** How far through its sweep a wall is at time t, 0..1. */
-function wallProgress(hz: Extract<Hazard, { kind: 'wall' }>, t: number) {
-  const p = Math.min(1, Math.max(0, (t - hz.hit) / (endOf(hz) - hz.hit)));
-  if (!hz.kicks) return p;
-  let jolts = 0;
-  for (const k of hz.kicks) {
-    if (t <= k) break;
-    // Fast out, settling in: a lurch, not a slide
-    const u = Math.min(1, (t - k) / LURCH);
-    jolts += 1 - (1 - u) * (1 - u) * (1 - u);
-  }
-  return WALL_CREEP * p + (1 - WALL_CREEP) * (jolts / hz.kicks.length);
-}
-
-/** The latest beat a lurching wall jolted on, for the renderer's flash. */
-export function lastKick(hz: Hazard, t: number) {
-  if (hz.kind !== 'wall' || !hz.kicks) return hz.hit;
-  let last = hz.hit;
-  for (const k of hz.kicks) { if (k > t) break; last = k; }
-  return last;
+/**
+ * Where a firework's rocket is at time t, in world units, and how far through its flight (0..1):
+ * up from below the arena, slowing into its spot, where it hangs until it bursts.
+ */
+export function rocketFlight(hz: Extract<Hazard, { kind: 'rocket' }>, songTime: number, arena: ArenaInfo) {
+  const t = localTime(hz, songTime);
+  const [ax, ay, w, h] = playArea(arena, hz.warn);
+  const u = Math.min(1, Math.max(0, (t - hz.warn) / Math.max(0.01, hz.hit - hz.warn)));
+  const at = (v: number) => {
+    const e = 1 - (1 - Math.min(1, v / ROCKET_RISE)) ** 3;
+    return [ax + (hz.from + (hz.x - hz.from) * e) * w, ay + (1.04 + (hz.y - 1.04) * e) * h] as const;
+  };
+  const [x, y] = at(u);
+  const [tx, ty] = at(Math.max(0, u - 0.12));
+  return { x, y, tailX: tx, tailY: ty, u, spotX: ax + hz.x * w, spotY: ay + hz.y * h };
 }
 
 /** Shapes of a hazard at time t (during its warning they describe where it will be). */
@@ -1514,19 +1501,6 @@ export function geometry(hz: Hazard, songTime: number, arena: ArenaInfo): Geo[] 
         ? [{ type: 'rect', x: ax + w / 2, y: at, hw: big, hh: half, rot: 0 }]
         : [{ type: 'rect', x: at, y: ay + h / 2, hw: half, hh: big, rot: 0 }];
     }
-    case 'wall': {
-      const p = wallProgress(hz, t);
-      const span = hz.axis === 'v' ? w : h; // direction of travel
-      const across = hz.axis === 'v' ? h : w;
-      const o = hz.axis === 'v' ? ax : ay, oa = hz.axis === 'v' ? ay : ax;
-      const from = o - hz.width, to = o + span + hz.width;
-      const at = hz.from === 0 ? from + (to - from) * p : to - (to - from) * p;
-      const g0 = oa + hz.gap * across - hz.gapSize / 2, g1 = oa + hz.gap * across + hz.gapSize / 2;
-      const segs: [number, number][] = [[-big, g0], [g1, big]];
-      return segs.map(([a, b]) => hz.axis === 'v'
-        ? { type: 'rect' as const, x: at, y: (a + b) / 2, hw: hz.width / 2, hh: (b - a) / 2, rot: 0 }
-        : { type: 'rect' as const, x: (a + b) / 2, y: at, hw: (b - a) / 2, hh: hz.width / 2, rot: 0 });
-    }
     case 'beam': {
       const tail = Math.max(0, Math.min(1, (endOf(hz) - t) / 0.2));
       if (hz.path) {
@@ -1541,6 +1515,8 @@ export function geometry(hz: Hazard, songTime: number, arena: ArenaInfo): Geo[] 
       const p = Math.min(1, Math.max(0, (t - hz.hit) / (endOf(hz) - hz.hit)));
       return [{ type: 'line', x: X(hz.x), y: Y(hz.y), angle: hz.a0 + (hz.a1 - hz.a0) * p, hw: (hz.width / 2) * tail }];
     }
+    case 'rocket':
+      return [{ type: 'circle', x: X(hz.x), y: Y(hz.y), r: hz.r * k }];
     case 'shot': {
       const d = Math.max(0, t - hz.hit) * hz.speed;
       return [{ type: 'circle', x: X(hz.x) + Math.cos(hz.angle) * d, y: Y(hz.y) + Math.sin(hz.angle) * d, r: hz.r }];
