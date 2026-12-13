@@ -1,3 +1,4 @@
+import { PRINT_CHROMA, PRINT_FPS, PRINT_SIZE, type TrackAnalysis } from '../../audio/analysis';
 import type { Hit } from '../../audio/driver';
 import { HealthPips, prepareCanvas, sectionIndexAt, Shake, SHAKE_MAX_PX } from '../common';
 import { drawLyrics } from '../lyrics';
@@ -5,14 +6,62 @@ import type { EffectSettings } from '../types';
 import { SPEED_STAGES } from '../wave/chart';
 import { STAGE_COLORS } from '../wave/render';
 import { borderAt, flightDist, localTime, restAt, SHIELD_R, sideAngle, spearPose, type Spear, type Voice } from './chart';
+import { drawBackdrop } from './backdrop';
 import type { ShieldSim, ShieldStep } from './sim';
 
 /**
  * Chunky pixel look: everything is flat rectangles on a grid of CELL world units, sprites only
  * ever turn by quarters, and nothing glows, so effects flash hard instead. Everything here moves
- * with the music: the border and the screen pump on kicks, flash on hits, the dust rushes with the
- * intensity, the lanes crawl one step per beat, blocks lurch the camera, and a rest stops it all.
+ * with the music: the arena nods, sways and breathes on the beat grid (the groove), a backdrop per
+ * run plays what that part of the music does (`backdrop.ts`), the song's bands grow off the border,
+ * kicks send shockwaves out of the core, the border and the screen pump on kicks, spears in flight
+ * flash on hits, the dust rushes with the intensity and jumps on the beats, the lanes crawl one
+ * step per beat, blocks lurch the camera, parried spears fly back out, and a rest stops it all.
  */
+/** Seconds a parried spear takes back out to the border. */
+const RICO_TIME = 0.2;
+/** Kicks this strong send a shockwave out of the core. */
+const WAVE_KICK = 0.35;
+const WAVE_TIME = 0.55;
+const BANDS = PRINT_SIZE - PRINT_CHROMA;
+/** Longest band bar off the border, share of its reach. */
+const BAND_LEN = 0.3;
+
+/**
+ * The groove: the arena moves on the beat grid, not only on detected hits, so it nods along
+ * steadily even where the detector is unsure. How far it nods down (screen px), sways side to side
+ * (px, the far end on each beat) and breathes (share of its size), at full intensity.
+ */
+const NOD = 9;
+const SWAY = 7;
+const BREATHE = 0.07;
+/** A beat with a hit this close to it lands harder. */
+const BEAT_SNAP = 0.07;
+/** How much harder a bar's downbeat lands. */
+const DOWNBEAT = 1.5;
+
+/** How far each band of the song gets at most, so the bars span their range. */
+const bandPeaks = new WeakMap<TrackAnalysis, Float32Array>();
+function bandLevels(a: TrackAnalysis, t: number, out: Float32Array) {
+  let peak = bandPeaks.get(a);
+  if (!peak) {
+    peak = new Float32Array(BANDS);
+    for (let o = 0; o < a.print.length; o += PRINT_SIZE) for (let b = 0; b < BANDS; b++) peak[b] = Math.max(peak[b], a.print[o + PRINT_CHROMA + b]);
+    bandPeaks.set(a, peak);
+  }
+  const n = a.print.length / PRINT_SIZE;
+  const f = Math.max(0, Math.min(n - 1.001, t * PRINT_FPS));
+  const i = Math.floor(f), k = f - i;
+  for (let b = 0; b < BANDS; b++) {
+    const v = a.print[i * PRINT_SIZE + PRINT_CHROMA + b] * (1 - k) + a.print[(i + 1) * PRINT_SIZE + PRINT_CHROMA + b] * k;
+    // Most of a band's range is its floor: show what's above it
+    out[b] = Math.max(0, (v / Math.max(1e-6, peak[b]) - 0.45) / 0.55);
+  }
+}
+
+interface Ricochet { side: number; voice: Voice; heavy: boolean; color: string; age: number }
+interface Ring { r: number; speed: number; age: number; life: number; color: string; alpha: number }
+
 const CELL = 0.75;
 const BG = '#000';
 const INK = '255, 255, 255';
@@ -116,17 +165,25 @@ export class ShieldRenderer {
   private stageFlash = 0;
   private toast: { text: string; color: string; age: number } | null = null;
   private intensity = 0;
-  /** Each lane's flash: a spear leaving its tip, a block on it. */
-  private tips = [0, 0, 0, 0];
+  /** Each lane's flash: a block on it. */
   private lanes = [0, 0, 0, 0];
-  /** Index into the chart's launches of the next spear to come into view. */
-  private launch = 0;
   /** Camera lurch from blocks, screen pixels. */
   private lurchX = 0;
   private lurchY = 0;
   private resting = false;
   /** How far the dust has rushed out, in screen-lengths. */
   private rush = 0;
+  private ricochets: Ricochet[] = [];
+  private rings: Ring[] = [];
+  private parryFlash = 0;
+  /** The current beat's push, 0..~1.5, its index, and how far through it the music is. */
+  private groove = 0;
+  private beatIndex = 0;
+  private beatPhase = 0;
+  /** How hard each beat of the chart lands, from the hits on it. */
+  private accents: { chart: unknown; a: Float32Array } | null = null;
+  private bands = new Float32Array(BANDS);
+  private shownBands = new Float32Array(BANDS);
 
   reset() {
     this.particles = [];
@@ -143,12 +200,44 @@ export class ShieldRenderer {
     this.stage = -1;
     this.stageFlash = 0;
     this.toast = null;
-    this.tips.fill(0);
     this.lanes.fill(0);
-    this.launch = 0;
     this.lurchX = 0;
     this.lurchY = 0;
     this.resting = false;
+    this.ricochets = [];
+    this.rings = [];
+    this.parryFlash = 0;
+    this.groove = 0;
+    this.shownBands.fill(0);
+  }
+
+  /** Per beat, the strongest hit on it (0 if none). */
+  private beatAccents(sim: ShieldSim) {
+    if (this.accents?.chart === sim.chart) return this.accents.a;
+    const { beatTimes: beats, onsetTimes: on, onsetStrength: str } = sim.analysis;
+    const a = new Float32Array(beats.length);
+    let j = 0;
+    for (let i = 0; i < beats.length; i++) {
+      while (j < on.length && on[j] < beats[i] - BEAT_SNAP) j++;
+      for (let k = j; k < on.length && on[k] <= beats[i] + BEAT_SNAP; k++) a[i] = Math.max(a[i], str[k]);
+    }
+    this.accents = { chart: sim.chart, a };
+    return a;
+  }
+
+  /** Where the music is on the beat grid, and how hard the current beat pushes. */
+  private stepGroove(sim: ShieldSim, t: number) {
+    const beats = sim.analysis.beatTimes;
+    let a = 0, b = beats.length;
+    while (a < b) { const m = (a + b) >> 1; if (beats[m] <= t) a = m + 1; else b = m; }
+    const i = a - 1;
+    if (i < 0 || i + 1 >= beats.length || this.resting) { this.groove = 0; return; }
+    this.beatIndex = i;
+    this.beatPhase = (t - beats[i]) / (beats[i + 1] - beats[i]);
+    const acc = this.beatAccents(sim)[i];
+    // Every beat nods a little once the music has some drive; hits on it, and the downbeat, harder
+    const push = (0.35 + 0.65 * acc) * (sim.analysis.beatInBar[i] === 0 ? DOWNBEAT : 1) * (0.25 + 0.75 * this.intensity);
+    this.groove = push * (1 - this.beatPhase) ** 3;
   }
 
   /** Sparks flying off the shield on a side. */
@@ -173,7 +262,19 @@ export class ShieldRenderer {
       this.flash = Math.max(this.flash, h.strength);
       // Hits under a held note rattle the shield
       if (this.holding) this.sparks(sim.side, 3 + Math.round(6 * h.strength), LANCE, 45);
+      // The kicks send shockwaves out of the core
+      if (h.lowness > 0.5 && h.strength >= WAVE_KICK) {
+        this.rings.push({ r: SHIELD_R * 0.5, speed: (this.border * 1.7) / WAVE_TIME, age: 0, life: WAVE_TIME, color: this.wash, alpha: 0.25 + 0.5 * h.strength });
+      }
     }
+    // Parried: right on the beat, the spear goes back where it came from
+    for (const s of res.parries) {
+      this.ricochets.push({ side: s.side, voice: s.voice, heavy: s.heavy, color: colorOf(s), age: 0 });
+      this.parryFlash = 1;
+      this.rings.push({ r: SHIELD_R, speed: 120, age: 0, life: 0.18, color: INK, alpha: 0.9 });
+      if (fx.screenshake) this.shake.kick(SHAKE_MAX_PX * (s.heavy ? 0.8 : 0.35) * fx.screenshakeMultiplier);
+    }
+
     for (const s of res.blocks) {
       const color = colorOf(s);
       this.blockFlash = 1;
@@ -208,14 +309,6 @@ export class ShieldRenderer {
       if (n > 0) this.sparks(sim.side, n, LANCE, 35);
     }
 
-    // Spears leave the border's tips with a pop
-    const launched = () => this.launch < c.launches.length && c.spears[c.launches[this.launch]].spawn <= t;
-    if (res.jumped) {
-      this.launch = 0;
-      while (launched()) this.launch++;
-    }
-    for (; launched(); this.launch++) this.tips[c.spears[c.launches[this.launch]].from] = 1;
-
     const resting = restAt(c.rests, t);
     // Back from a rest: everything comes on at once
     if (this.resting && !resting && !res.jumped) this.screenFlash = 1;
@@ -247,7 +340,9 @@ export class ShieldRenderer {
 
     const target = sim.intensityAt(t);
     this.intensity += (target - this.intensity) * (1 - Math.exp(-dt / (target > this.intensity ? 0.08 : 0.35)));
-    if (!resting) this.rush += dt * (0.04 + 0.5 * this.intensity);
+    this.stepGroove(sim, t);
+    // The dust jumps out on every beat
+    if (!resting) this.rush += dt * (0.04 + 0.5 * this.intensity + 1.2 * this.groove);
 
     const decay = (v: number, tau: number) => v * Math.exp(-dt / tau);
     this.stageFlash = decay(this.stageFlash, 0.15);
@@ -259,12 +354,38 @@ export class ShieldRenderer {
     this.lurchX = decay(this.lurchX, 0.05);
     this.lurchY = decay(this.lurchY, 0.05);
     for (let i = 0; i < 4; i++) {
-      this.tips[i] = decay(this.tips[i], 0.08);
       this.lanes[i] = decay(this.lanes[i], 0.07);
     }
     if (this.blast) {
       this.blast.left -= dt;
       if (this.blast.left <= 0) this.blast = null;
+    }
+    this.parryFlash = decay(this.parryFlash, 0.08);
+    for (const r of this.ricochets) {
+      const was = r.age;
+      r.age += dt;
+      // It bursts on the border
+      if (was < RICO_TIME && r.age >= RICO_TIME) {
+        const a = sideAngle(r.side);
+        const x = Math.cos(a) * this.border, y = Math.sin(a) * this.border;
+        const n = r.heavy ? 40 : r.voice === 'hat' ? 8 : 16;
+        for (let i = 0; i < n; i++) {
+          const ang = (i / n) * Math.PI * 2;
+          const v = (r.heavy ? 90 : 55) * (0.6 + 0.4 * Math.random());
+          this.particles.push({ x, y, vx: Math.cos(ang) * v, vy: Math.sin(ang) * v, life: 0.2 + Math.random() * 0.25, color: r.color, size: r.heavy ? 2 : 1 });
+        }
+        this.flash = Math.max(this.flash, r.heavy ? 1 : 0.6);
+      }
+    }
+    this.ricochets = this.ricochets.filter((r) => r.age < RICO_TIME);
+    for (const r of this.rings) { r.age += dt; r.r += r.speed * dt; }
+    this.rings = this.rings.filter((r) => r.age < r.life);
+    if (!this.resting) {
+      bandLevels(sim.analysis, t, this.bands);
+      for (let b = 0; b < BANDS; b++) {
+        const v = this.bands[b], cur = this.shownBands[b];
+        this.shownBands[b] = cur + (v - cur) * (1 - Math.exp(-dt / (v > cur ? 0.02 : 0.12)));
+      }
     }
     this.shake.step(dt);
     this.pips.update(sim.hp, dt);
@@ -306,9 +427,13 @@ export class ShieldRenderer {
     // A whole number of device pixels per cell keeps every edge crisp
     const perUnit = (Math.min(w, h) / 100) * dpr * this.view;
     const cell = Math.max(1, Math.round(CELL * perUnit));
-    const cells = perUnit / cell;
-    const ox = Math.round(canvas.width / 2 + (this.shake.x + this.lurchX) * dpr);
-    const oy = Math.round(canvas.height / 2 + (this.shake.y + this.lurchY) * dpr);
+    // The groove: the arena breathes out on each beat (its pixels stay the same size), nods
+    // down onto it and sways to the far side on every beat, back through the middle in between
+    const move = fx.screenshake ? fx.screenshakeMultiplier : 0;
+    const cells = (perUnit / cell) * (1 + BREATHE * this.groove * move);
+    const swing = !this.resting ? Math.cos(Math.PI * (this.beatIndex + this.beatPhase)) * SWAY * (0.2 + 0.8 * this.intensity) * move : 0;
+    const ox = Math.round(canvas.width / 2 + (this.shake.x + this.lurchX + swing) * dpr);
+    const oy = Math.round(canvas.height / 2 + (this.shake.y + this.lurchY + NOD * this.groove * move) * dpr);
     /**
      * Draws from then on in cells, from (x, y) cells off the centre, with +x turned to quarter q.
      * Turns around the middle of the centre cell, so a lane on the axis stays on it on all sides.
@@ -336,6 +461,11 @@ export class ShieldRenderer {
       ctx.fillRect(Math.round(Math.cos(a) * d), Math.round(Math.sin(a) * d), 1, 1);
     }
 
+    // What this part of the song does, behind everything; a rest holds it where the music stopped
+    place(0);
+    const rest = sim.chart.rests.find(([s0, s1]) => t >= s0 && t < s1);
+    drawBackdrop(ctx, sim.analysis, sim.chart, rest ? rest[0] : t, { far, span: Math.ceil(span / 2), color: this.wash, intensity: this.intensity });
+
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     drawLyrics(ctx, w, h, fx, t, { font: 'monospace', color: INK, y: 0.86, height: 0.2 });
 
@@ -346,6 +476,7 @@ export class ShieldRenderer {
 
     const heavyLane = [false, false, false, false];
     for (const s of inView) if (s.heavy) heavyLane[s.side] = true;
+
     // The lanes crawl inward a step at a time: a whole dash per beat
     const crawl = this.resting ? 0 : 3 - this.beatStep(sim);
     for (let side = 0; side < 4; side++) {
@@ -353,9 +484,6 @@ export class ShieldRenderer {
       const lane = heavyLane[side] ? HEAVY : INK;
       const alpha = heavyLane[side] ? 0.75 : Math.min(1, (side === sim.side ? 0.3 : 0.14) + 0.6 * this.lanes[side]);
       for (let d = near + 1 + crawl; d < far; d += 4) fill(lane, alpha, d, 0, 2, 1);
-      // The tip: pops as a spear leaves it
-      const pop = Math.round(this.tips[side] * 3);
-      fill(this.color, Math.min(1, 0.5 + 0.5 * this.flash + this.tips[side]), far - pop, -3 - pop, 2 + 2 * pop, 7 + 2 * pop);
     }
     // The border: a diamond with its tips where the lanes come in
     place(0);
@@ -365,6 +493,32 @@ export class ShieldRenderer {
       ctx.fillRect(i - far, -i, 1, 1);
       ctx.fillRect(far - i, -i, 1, 1);
       ctx.fillRect(-i, far - i, 1, 1);
+    }
+    // The song's bands grow off the border, the bass in the middle of each edge, the highs out by
+    // the tips; shockwaves as diamonds
+    place(0);
+    ctx.fillStyle = `rgba(${this.color}, ${0.22 + 0.3 * this.flash})`;
+    const seg = Math.max(3, Math.floor(far / BANDS));
+    for (let i = 1; i < far; i++) {
+      if (i % seg === 0) continue;
+      const b = Math.min(BANDS - 1, Math.floor((1 - Math.min(i, far - i) / (far / 2)) * BANDS));
+      const len = Math.round(this.shownBands[b] ** 1.5 * far * BAND_LEN * (0.55 + 0.45 * this.intensity));
+      for (let k = 2; k < len; k++) {
+        ctx.fillRect(i + k, far - i + k, 1, 1);
+        ctx.fillRect(i - far - k, -i - k, 1, 1);
+        ctx.fillRect(far - i + k, -i - k, 1, 1);
+        ctx.fillRect(-i - k, far - i + k, 1, 1);
+      }
+    }
+    for (const ring of this.rings) {
+      const rr = Math.round(ring.r * cells);
+      ctx.fillStyle = `rgba(${ring.color}, ${ring.alpha * (1 - ring.age / ring.life)})`;
+      for (let i = 0; i < rr; i++) {
+        ctx.fillRect(i, rr - i, 1, 1);
+        ctx.fillRect(i - rr, -i, 1, 1);
+        ctx.fillRect(rr - i, -i, 1, 1);
+        ctx.fillRect(-i, rr - i, 1, 1);
+      }
     }
     if (this.blast) {
       place(quarterOf(sideAngle(this.blast.side)));
@@ -392,15 +546,34 @@ export class ShieldRenderer {
       const pose = spearPose(s, t);
       place(quarterOf(pose.angle), Math.round(Math.cos(pose.angle) * dist), Math.round(Math.sin(pose.angle) * dist));
       const art = s.heavy ? HEAVY_SPRITE : SPRITES[s.voice];
+      // A hit flashes an outline round everything in flight
+      if (this.flash > 0.3 && !this.resting) {
+        ctx.fillStyle = `rgba(${this.color}, ${Math.min(1, this.flash)})`;
+        for (const r of art.runs) {
+          const x = pose.backwards ? art.len - r.x - r.w : r.x;
+          ctx.fillRect(x - 1, r.y - 1, r.w + 2, 3);
+        }
+      }
       ctx.fillStyle = `rgb(${color})`;
       // Tail first: mirrored along its length, its tail still leading the way in
       for (const r of art.runs) ctx.fillRect(pose.backwards ? art.len - r.x - r.w : r.x, r.y, r.w, 1);
     }
 
+    // Parried spears fly back out, tumbling a quarter turn at a time
+    for (const r of this.ricochets) {
+      const k = r.age / RICO_TIME;
+      const d = Math.round((near + (far - near) * (1 - (1 - k) * (1 - k))));
+      const a = sideAngle(r.side);
+      const art = r.heavy ? HEAVY_SPRITE : SPRITES[r.voice];
+      place((quarterOf(a) + 2 + Math.floor(r.age / 0.04)) % 4, Math.round(Math.cos(a) * d), Math.round(Math.sin(a) * d));
+      ctx.fillStyle = `rgb(${r.color})`;
+      for (const run of art.runs) ctx.fillRect(run.x - (art.len >> 1), run.y, run.w, 1);
+    }
+
     // The core: a diamond that kicks with the bass and blinks while it can't be hurt
     if (!(sim.invuln > 0 && Math.floor(t * 14) % 2 === 0)) {
       place(0);
-      const r = 5 + Math.round(this.thump * 3);
+      const r = 5 + Math.round(Math.max(this.thump, this.groove) * 3);
       ctx.fillStyle = `rgb(${this.hurtFlash > 0.1 ? HEAVY : INK})`;
       for (let y = -r; y <= r; y++) ctx.fillRect(Math.abs(y) - r, y, 2 * (r - Math.abs(y)) + 1, 1);
     }
@@ -412,7 +585,7 @@ export class ShieldRenderer {
 
     // The shield: holding a lance keeps it in the lance's colour
     const color = this.hurtFlash > 0.2 ? HEAVY : this.holding ? LANCE : this.blockFlash > 0.15 ? this.blockColor : INK;
-    const thick = this.holding || this.blockFlash > 0.15 ? 3 : 2;
+    const thick = this.parryFlash > 0.2 ? 4 : this.holding || this.blockFlash > 0.15 ? 3 : 2;
     place(quarterOf(sideAngle(sim.side)));
     ctx.fillStyle = `rgb(${color})`;
     ctx.fillRect(near - thick, -9, thick, 19);

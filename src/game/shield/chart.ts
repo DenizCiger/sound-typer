@@ -50,6 +50,8 @@ export interface ShieldChart {
   parts: SpeedPart[];
   /** What each part of the song does: a build squeezes the border in, a drop bursts it open. */
   sections: ShieldSection[];
+  /** Shapes' runs (bars that sound alike, each with a theme): the renderer's backdrop follows them. */
+  runs: ShapesRun[];
   /** Silences (start, return): spears hang in the air, the return hit lands. */
   rests: [number, number][];
   beats: Float32Array;
@@ -708,5 +710,5 @@ export function buildShieldChart(a: TrackAnalysis, difficulty: Difficulty): Shie
   for (const b of bars) {
     if (b - checkpoints[checkpoints.length - 1] >= CHECKPOINT_EVERY && a.duration - b > CHECKPOINT_END) checkpoints.push(b);
   }
-  return { parts, sections, rests, beats: a.beatTimes, spears, launches, maxLead, checkpoints, maxHp: p.hp, late: p.late };
+  return { parts, sections, runs, rests, beats: a.beatTimes, spears, launches, maxLead, checkpoints, maxHp: p.hp, late: p.late };
 }

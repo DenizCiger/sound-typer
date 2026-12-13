@@ -11,10 +11,14 @@ const MAX_CATCHUP = 0.25;
 const EARLY = 0.05;
 /** A finger has to be this far from the centre to aim the shield. */
 const AIM_DEADZONE = 2;
+/** A press on a spear's side this close to its arrival parries it (blocks it with a flourish). */
+const PARRY = 0.075;
 
 export interface ShieldStep {
   /** Spears blocked this frame. */
   blocks: Spear[];
+  /** Those of them parried: their side pressed right on their beat. */
+  parries: Spear[];
   /** A spear got through and hurt. */
   hit: Side | null;
   /** A lance is being held off right now. */
@@ -28,7 +32,7 @@ export interface ShieldStep {
 
 export class ShieldSim {
   readonly chart: ShieldChart;
-  private analysis: TrackAnalysis;
+  readonly analysis: TrackAnalysis;
   private lastPos = -1;
   private pendingRewind: number | null = null;
   private expectRewind: number | null = null;
@@ -38,6 +42,8 @@ export class ShieldSim {
   private offSince: number | null = null;
   /** The current lance's first contact has been reported. */
   private touched = false;
+  /** When each side was last pressed (pressing the side already faced counts too). */
+  private pressAt = [-Infinity, -Infinity, -Infinity, -Infinity];
 
   /** Index of the first spear that hasn't been dealt with. */
   cursor = 0;
@@ -97,6 +103,7 @@ export class ShieldSim {
     while (i < s.length && s[i].end < t) i++;
     this.cursor = i;
     this.leftAt.fill(-Infinity);
+    this.pressAt.fill(-Infinity);
     this.offSince = null;
     this.touched = false;
   }
@@ -105,6 +112,7 @@ export class ShieldSim {
     let side = this.side as number;
     if (input.facing !== null) {
       side = input.facing;
+      this.pressAt[side] = pos;
     } else if (input.target) {
       const dx = input.target[0] - this.player.x, dy = input.target[1] - this.player.y;
       if (Math.hypot(dx, dy) >= AIM_DEADZONE) {
@@ -145,7 +153,7 @@ export class ShieldSim {
   }
 
   step(pos: number, input: GameInput): ShieldStep {
-    const res: ShieldStep = { blocks: [], hit: null, holding: false, died: false, checkpoint: false, rewound: false, jumped: false };
+    const res: ShieldStep = { blocks: [], parries: [], hit: null, holding: false, died: false, checkpoint: false, rewound: false, jumped: false };
     const jumped = this.lastPos >= 0 && (pos < this.lastPos || pos - this.lastPos > MAX_CATCHUP);
     if (this.lastPos < 0 || jumped) {
       if (this.expectRewind !== null && Math.abs(pos - this.expectRewind) < 0.5) {
@@ -180,6 +188,7 @@ export class ShieldSim {
         if (!this.stepLance(s, pos, res)) break;
       } else if (this.facing(s)) {
         res.blocks.push(s);
+        if (Math.abs(this.pressAt[s.side] - s.arrive) <= PARRY) res.parries.push(s);
       } else if (pos >= s.arrive + c.late) {
         this.hurt(s, res);
       } else {
